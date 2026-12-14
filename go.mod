@@ -6,7 +6,7 @@ require (
 	github.com/OneOfOne/xxhash v1.2.8
 	github.com/ahmetb/govvv v0.3.0
 	github.com/anyproto/any-store v1.0.4
-	github.com/anyproto/any-sync v0.13.11
+	github.com/anyproto/any-sync v0.13.13-0.20261214172109-b30760d739bc
 	github.com/aws/aws-sdk-go v1.55.8
 	github.com/cespare/xxhash/v2 v2.3.0
 	github.com/go-redsync/redsync/v4 v4.18.2
@@ -84,5 +84,5 @@ require (
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.11.0 // indirect
 	modernc.org/sqlite v1.38.0 // indirect
-	storj.io/drpc v1.1.0 // indirect
+	storj.io/drpc v1.1.1 // indirect
 )

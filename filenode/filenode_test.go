@@ -3,17 +3,25 @@ package filenode
 import (
 	"context"
 	"fmt"
+	"net"
 	"testing"
+	"time"
 
 	"github.com/anyproto/any-sync/acl"
 	"github.com/anyproto/any-sync/acl/mock_acl"
 	"github.com/anyproto/any-sync/app"
+	"github.com/anyproto/any-sync/auth"
+	"github.com/anyproto/any-sync/auth/authproto"
+	"github.com/anyproto/any-sync/auth/mock_auth"
 	"github.com/anyproto/any-sync/commonfile/fileblockstore"
 	"github.com/anyproto/any-sync/commonfile/fileproto"
 	"github.com/anyproto/any-sync/commonfile/fileproto/fileprotoerr"
 	"github.com/anyproto/any-sync/commonspace/object/acl/list"
 	"github.com/anyproto/any-sync/metric"
 	"github.com/anyproto/any-sync/net/peer"
+	"github.com/anyproto/any-sync/net/rpc"
+	"github.com/anyproto/any-sync/net/rpc/encoding"
+	"github.com/anyproto/any-sync/net/rpc/rpcerr"
 	"github.com/anyproto/any-sync/net/rpc/server"
 	"github.com/anyproto/any-sync/nodeconf"
 	"github.com/anyproto/any-sync/nodeconf/mock_nodeconf"
@@ -23,6 +31,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
+	"storj.io/drpc"
+	"storj.io/drpc/drpcconn"
 
 	"github.com/anyproto/any-sync-filenode/config"
 	"github.com/anyproto/any-sync-filenode/index"
@@ -692,10 +702,56 @@ func defaultAclList(t *testing.T, spaceId string) list.AclList {
 	return newAclList(t, spaceId, "a.init::a")
 }
 
+type fixture struct {
+	*fileNode
+	auth       *mock_auth.MockAuthService
+	index      *mock_index.MockIndex
+	store      *mock_store.MockStore
+	ctrl       *gomock.Controller
+	a          *app.App
+	aclService *mock_acl.MockAclService
+	serv       server.DRPCServer
+	nodeConf   *mock_nodeconf.MockService
+}
+
+func (fx *fixture) Finish(t *testing.T) {
+	fx.ctrl.Finish()
+	require.NoError(t, fx.a.Close(context.Background()))
+}
+
+func (fx *fixture) expectAddSingleBlock(ctx context.Context, p addBlockExpectation) {
+	fx.aclService.EXPECT().ReadList(gomock.Any(), p.storeKey.SpaceId, gomock.Any()).
+		DoAndReturn(func(_ context.Context, _ string, fn func(list.AclList) error) error {
+			return fn(p.aclList)
+		})
+	fx.index.EXPECT().Migrate(ctx, p.storeKey)
+	fx.index.EXPECT().CheckAndMoveOwnership(ctx, p.storeKey, p.storeKey.GroupId, gomock.Any()).Return(nil)
+	fx.index.EXPECT().CheckLimits(ctx, p.storeKey)
+	fx.index.EXPECT().BlocksLock(ctx, []blocks.Block{p.block}).Return(func() {}, nil)
+	fx.index.EXPECT().BlocksGetNonExistent(ctx, []blocks.Block{p.block}).Return([]blocks.Block{p.block}, nil)
+	fx.store.EXPECT().Add(ctx, []blocks.Block{p.block})
+	fx.index.EXPECT().BlocksAdd(ctx, []blocks.Block{p.block})
+	fx.index.EXPECT().OnBlockUploaded(ctx, []blocks.Block{p.block})
+	fx.index.EXPECT().CidEntriesByBlocks(ctx, []blocks.Block{p.block}).Return(&index.CidEntries{}, nil)
+	fx.index.EXPECT().FileBind(ctx, p.storeKey, p.fileId, gomock.Any())
+}
+
+type addBlockExpectation struct {
+	aclList  list.AclList
+	block    blocks.Block
+	storeKey index.Key
+	fileId   string
+}
+
 func newFixture(t *testing.T) *fixture {
+	return newFixtureWithAuth(t, true)
+}
+
+func newFixtureWithAuth(t *testing.T, allowAll bool) *fixture {
 	ctrl := gomock.NewController(t)
 	fx := &fixture{
 		fileNode:   New().(*fileNode),
+		auth:       mock_auth.NewMockAuthService(ctrl),
 		index:      mock_index.NewMockIndex(ctrl),
 		store:      mock_store.NewMockStore(ctrl),
 		aclService: mock_acl.NewMockAclService(ctrl),
@@ -703,6 +759,14 @@ func newFixture(t *testing.T) *fixture {
 		serv:       server.New(),
 		ctrl:       ctrl,
 		a:          new(app.App),
+	}
+
+	fx.auth.EXPECT().Name().Return(auth.CName).AnyTimes()
+	fx.auth.EXPECT().Init(gomock.Any()).AnyTimes()
+	fx.auth.EXPECT().Run(gomock.Any()).AnyTimes()
+	fx.auth.EXPECT().Close(gomock.Any()).AnyTimes()
+	if allowAll {
+		fx.auth.EXPECT().IsAllow(gomock.Any(), gomock.Any()).Return(true).AnyTimes()
 	}
 
 	fx.index.EXPECT().Name().Return(index.CName).AnyTimes()
@@ -725,6 +789,7 @@ func newFixture(t *testing.T) *fixture {
 
 	fx.a.Register(metric.New()).
 		Register(fx.serv).
+		Register(fx.auth).
 		Register(fx.index).
 		Register(fx.store).
 		Register(fx.aclService).
@@ -733,22 +798,6 @@ func newFixture(t *testing.T) *fixture {
 		Register(&config.Config{})
 	require.NoError(t, fx.a.Start(context.Background()))
 	return fx
-}
-
-type fixture struct {
-	*fileNode
-	index      *mock_index.MockIndex
-	store      *mock_store.MockStore
-	ctrl       *gomock.Controller
-	a          *app.App
-	aclService *mock_acl.MockAclService
-	serv       server.DRPCServer
-	nodeConf   *mock_nodeconf.MockService
-}
-
-func (fx *fixture) Finish(t *testing.T) {
-	fx.ctrl.Finish()
-	require.NoError(t, fx.a.Close(context.Background()))
 }
 
 func newRandKey() (context.Context, index.Key) {
@@ -766,4 +815,689 @@ func mustPubKey(ctx context.Context) crypto.PubKey {
 		panic(err)
 	}
 	return pubKey
+}
+
+type testFilesGetStream struct {
+	drpc.Stream
+	ctx     context.Context
+	fileIds []string
+}
+
+func (s *testFilesGetStream) Context() context.Context {
+	return s.ctx
+}
+
+func (s *testFilesGetStream) Send(resp *fileproto.FilesGetResponse) error {
+	s.fileIds = append(s.fileIds, resp.FileId)
+	return nil
+}
+
+func TestFileNode_SyncGrants(t *testing.T) {
+	t.Run("blockPush denied before cid cast", func(t *testing.T) {
+		fx := newFixtureWithAuth(t, false)
+		defer fx.Finish(t)
+
+		ctx, storeKey := newRandKey()
+		fx.auth.EXPECT().IsAllow(ctx, auth.Action{
+			SpaceId: storeKey.SpaceId,
+			Op:      "blockPush",
+			Perm:    authproto.Permission_FileWrite,
+		}).Return(false)
+
+		resp, err := fx.handler.BlockPush(ctx, &fileproto.BlockPushRequest{
+			SpaceId: storeKey.SpaceId,
+			FileId:  "file-1",
+			Cid:     []byte("not-a-cid"),
+			Data:    []byte("payload"),
+		})
+		require.ErrorIs(t, err, auth.ErrGrantRequired)
+		assert.True(t, auth.IsGrantDenied(err))
+		assert.Nil(t, resp)
+	})
+
+	t.Run("blockPush allowed", func(t *testing.T) {
+		fx := newFixtureWithAuth(t, false)
+		defer fx.Finish(t)
+
+		_, storeKey := newRandKey()
+		fileId := testutil.NewRandCid().String()
+		b := testutil.NewRandBlock(256)
+
+		aclList := defaultAclList(t, storeKey.SpaceId)
+		idRaw, err := aclList.AclState().Identity().Marshall()
+		require.NoError(t, err)
+		storeKey.GroupId = aclList.AclState().Identity().Account()
+		ctx := peer.CtxWithIdentity(context.Background(), idRaw)
+
+		fx.auth.EXPECT().IsAllow(ctx, auth.Action{
+			SpaceId: storeKey.SpaceId,
+			Op:      "blockPush",
+			Perm:    authproto.Permission_FileWrite,
+		}).Return(true)
+		fx.expectAddSingleBlock(ctx, addBlockExpectation{
+			storeKey: storeKey,
+			aclList:  aclList,
+			fileId:   fileId,
+			block:    b,
+		})
+
+		resp, err := fx.handler.BlockPush(ctx, &fileproto.BlockPushRequest{
+			SpaceId: storeKey.SpaceId,
+			FileId:  fileId,
+			Cid:     b.Cid().Bytes(),
+			Data:    b.RawData(),
+		})
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+	})
+
+	t.Run("blockPushMany deduplicates single space", func(t *testing.T) {
+		fx := newFixtureWithAuth(t, false)
+		defer fx.Finish(t)
+
+		_, storeKey := newRandKey()
+		fileId1 := testutil.NewRandCid().String()
+		fileId2 := testutil.NewRandCid().String()
+		b1 := testutil.NewRandBlock(128)
+		b2 := testutil.NewRandBlock(128)
+
+		aclList := defaultAclList(t, storeKey.SpaceId)
+		idRaw, err := aclList.AclState().Identity().Marshall()
+		require.NoError(t, err)
+		storeKey.GroupId = aclList.AclState().Identity().Account()
+		ctx := peer.CtxWithIdentity(context.Background(), idRaw)
+
+		fx.auth.EXPECT().IsAllow(ctx, auth.Action{
+			SpaceId: storeKey.SpaceId,
+			Op:      "blockPushMany",
+			Perm:    authproto.Permission_FileWrite,
+		}).Return(true).Times(1)
+		fx.expectAddSingleBlock(ctx, addBlockExpectation{
+			storeKey: storeKey,
+			aclList:  aclList,
+			fileId:   fileId1,
+			block:    b1,
+		})
+		fx.expectAddSingleBlock(ctx, addBlockExpectation{
+			storeKey: storeKey,
+			aclList:  aclList,
+			fileId:   fileId2,
+			block:    b2,
+		})
+
+		resp, err := fx.handler.BlockPushMany(ctx, &fileproto.BlockPushManyRequest{
+			FileBlocks: []*fileproto.FileBlocks{
+				{
+					SpaceId: storeKey.SpaceId,
+					FileId:  fileId1,
+					Blocks:  []*fileproto.Block{{Cid: b1.Cid().Bytes(), Data: b1.RawData()}},
+				},
+				{
+					SpaceId: storeKey.SpaceId,
+					FileId:  fileId2,
+					Blocks:  []*fileproto.Block{{Cid: b2.Cid().Bytes(), Data: b2.RawData()}},
+				},
+			},
+		})
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+	})
+
+	t.Run("blockPushMany multi-space denial prevents partial writes", func(t *testing.T) {
+		fx := newFixtureWithAuth(t, false)
+		defer fx.Finish(t)
+
+		ctx, key1 := newRandKey()
+		space1 := key1.SpaceId
+		space2 := testutil.NewRandSpaceId()
+		space3 := testutil.NewRandSpaceId()
+		b1 := testutil.NewRandBlock(128)
+		b2 := testutil.NewRandBlock(128)
+
+		gomock.InOrder(
+			fx.auth.EXPECT().IsAllow(ctx, auth.Action{
+				SpaceId: space1,
+				Op:      "blockPushMany",
+				Perm:    authproto.Permission_FileWrite,
+			}).Return(true).Times(1),
+			fx.auth.EXPECT().IsAllow(ctx, auth.Action{
+				SpaceId: space2,
+				Op:      "blockPushMany",
+				Perm:    authproto.Permission_FileWrite,
+			}).Return(false).Times(1),
+		)
+
+		resp, err := fx.handler.BlockPushMany(ctx, &fileproto.BlockPushManyRequest{
+			FileBlocks: []*fileproto.FileBlocks{
+				{
+					SpaceId: space1,
+					FileId:  "f1",
+					Blocks:  []*fileproto.Block{{Cid: b1.Cid().Bytes(), Data: b1.RawData()}},
+				},
+				{
+					SpaceId: space1,
+					FileId:  "f2",
+					Blocks:  []*fileproto.Block{{Cid: b1.Cid().Bytes(), Data: b1.RawData()}},
+				},
+				{
+					SpaceId: space2,
+					FileId:  "f3",
+					Blocks:  []*fileproto.Block{{Cid: b2.Cid().Bytes(), Data: b2.RawData()}},
+				},
+				{
+					SpaceId: space3,
+					FileId:  "f4",
+					Blocks:  []*fileproto.Block{{Cid: b2.Cid().Bytes(), Data: b2.RawData()}},
+				},
+			},
+		})
+		require.ErrorIs(t, err, auth.ErrGrantRequired)
+		assert.Nil(t, resp)
+	})
+
+	t.Run("blockPushMany multi-space all allowed", func(t *testing.T) {
+		fx := newFixtureWithAuth(t, false)
+		defer fx.Finish(t)
+
+		_, key1 := newRandKey()
+		_, key2 := newRandKey()
+		acl1 := defaultAclList(t, key1.SpaceId)
+		ownerPub := acl1.AclState().Identity()
+		idRaw, err := ownerPub.Marshall()
+		require.NoError(t, err)
+		key1.GroupId = ownerPub.Account()
+		key2.GroupId = ownerPub.Account()
+		ctx := peer.CtxWithIdentity(context.Background(), idRaw)
+
+		b1 := testutil.NewRandBlock(64)
+		b2 := testutil.NewRandBlock(64)
+
+		gomock.InOrder(
+			fx.auth.EXPECT().IsAllow(ctx, auth.Action{
+				SpaceId: key1.SpaceId,
+				Op:      "blockPushMany",
+				Perm:    authproto.Permission_FileWrite,
+			}).Return(true).Times(1),
+			fx.auth.EXPECT().IsAllow(ctx, auth.Action{
+				SpaceId: key2.SpaceId,
+				Op:      "blockPushMany",
+				Perm:    authproto.Permission_FileWrite,
+			}).Return(true).Times(1),
+		)
+
+		fx.expectAddSingleBlock(ctx, addBlockExpectation{
+			storeKey: key1,
+			aclList:  acl1,
+			fileId:   "f1",
+			block:    b1,
+		})
+		fx.expectAddSingleBlock(ctx, addBlockExpectation{
+			storeKey: key2,
+			aclList:  acl1,
+			fileId:   "f2",
+			block:    b2,
+		})
+
+		resp, err := fx.handler.BlockPushMany(ctx, &fileproto.BlockPushManyRequest{
+			FileBlocks: []*fileproto.FileBlocks{
+				{
+					SpaceId: key1.SpaceId,
+					FileId:  "f1",
+					Blocks:  []*fileproto.Block{{Cid: b1.Cid().Bytes(), Data: b1.RawData()}},
+				},
+				{
+					SpaceId: key2.SpaceId,
+					FileId:  "f2",
+					Blocks:  []*fileproto.Block{{Cid: b2.Cid().Bytes(), Data: b2.RawData()}},
+				},
+			},
+		})
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+	})
+
+	t.Run("blockPushMany nil element does not panic", func(t *testing.T) {
+		fx := newFixtureWithAuth(t, false)
+		defer fx.Finish(t)
+
+		ctx, _ := newRandKey()
+		fx.auth.EXPECT().IsAllow(ctx, auth.Action{
+			SpaceId: "",
+			Op:      "blockPushMany",
+			Perm:    authproto.Permission_FileWrite,
+		}).Return(true)
+
+		resp, err := fx.handler.BlockPushMany(ctx, &fileproto.BlockPushManyRequest{
+			FileBlocks: []*fileproto.FileBlocks{nil},
+		})
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+	})
+
+	t.Run("blocksBind denied and allowed", func(t *testing.T) {
+		fx := newFixtureWithAuth(t, false)
+		defer fx.Finish(t)
+
+		_, storeKey := newRandKey()
+		fileId := testutil.NewRandCid().String()
+		b := testutil.NewRandBlock(64)
+
+		aclList := defaultAclList(t, storeKey.SpaceId)
+		idRaw, err := aclList.AclState().Identity().Marshall()
+		require.NoError(t, err)
+		storeKey.GroupId = aclList.AclState().Identity().Account()
+		ctx := peer.CtxWithIdentity(context.Background(), idRaw)
+
+		fx.auth.EXPECT().IsAllow(ctx, auth.Action{
+			SpaceId: storeKey.SpaceId,
+			Op:      "blocksBind",
+			Perm:    authproto.Permission_FileWrite,
+		}).Return(false)
+
+		resp, err := fx.handler.BlocksBind(ctx, &fileproto.BlocksBindRequest{
+			SpaceId: storeKey.SpaceId,
+			FileId:  fileId,
+			Cids:    [][]byte{b.Cid().Bytes()},
+		})
+		require.ErrorIs(t, err, auth.ErrGrantRequired)
+		assert.Nil(t, resp)
+
+		fx.auth.EXPECT().IsAllow(ctx, auth.Action{
+			SpaceId: storeKey.SpaceId,
+			Op:      "blocksBind",
+			Perm:    authproto.Permission_FileWrite,
+		}).Return(true)
+		fx.aclService.EXPECT().ReadList(gomock.Any(), storeKey.SpaceId, gomock.Any()).
+			DoAndReturn(func(_ context.Context, _ string, fn func(list.AclList) error) error {
+				return fn(aclList)
+			})
+		fx.index.EXPECT().Migrate(ctx, storeKey)
+		fx.index.EXPECT().CheckAndMoveOwnership(ctx, storeKey, storeKey.GroupId, gomock.Any()).Return(nil)
+		fx.index.EXPECT().CheckLimits(ctx, storeKey)
+		cidEntries := &index.CidEntries{}
+		fx.index.EXPECT().CidEntries(ctx, []cid.Cid{b.Cid()}).Return(cidEntries, nil)
+		fx.index.EXPECT().FileBind(ctx, storeKey, fileId, cidEntries)
+
+		resp, err = fx.handler.BlocksBind(ctx, &fileproto.BlocksBindRequest{
+			SpaceId: storeKey.SpaceId,
+			FileId:  fileId,
+			Cids:    [][]byte{b.Cid().Bytes()},
+		})
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+	})
+
+	t.Run("spaceLimitSet denied and allowed", func(t *testing.T) {
+		fx := newFixtureWithAuth(t, false)
+		defer fx.Finish(t)
+
+		_, storeKey := newRandKey()
+		aclList := defaultAclList(t, storeKey.SpaceId)
+		idRaw, err := aclList.AclState().Identity().Marshall()
+		require.NoError(t, err)
+		storeKey.GroupId = aclList.AclState().Identity().Account()
+		ctx := peer.CtxWithIdentity(context.Background(), idRaw)
+
+		fx.auth.EXPECT().IsAllow(ctx, auth.Action{
+			SpaceId: storeKey.SpaceId,
+			Op:      "spaceLimitSet",
+			Perm:    authproto.Permission_FileWrite,
+		}).Return(false)
+
+		resp, err := fx.handler.SpaceLimitSet(ctx, &fileproto.SpaceLimitSetRequest{
+			SpaceId: storeKey.SpaceId,
+			Limit:   12345,
+		})
+		require.ErrorIs(t, err, auth.ErrGrantRequired)
+		assert.Nil(t, resp)
+
+		fx.auth.EXPECT().IsAllow(ctx, auth.Action{
+			SpaceId: storeKey.SpaceId,
+			Op:      "spaceLimitSet",
+			Perm:    authproto.Permission_FileWrite,
+		}).Return(true)
+		fx.aclService.EXPECT().ReadList(gomock.Any(), storeKey.SpaceId, gomock.Any()).
+			DoAndReturn(func(_ context.Context, _ string, fn func(list.AclList) error) error {
+				return fn(aclList)
+			})
+		fx.index.EXPECT().Migrate(ctx, storeKey)
+		fx.index.EXPECT().CheckAndMoveOwnership(ctx, storeKey, storeKey.GroupId, gomock.Any()).Return(nil)
+		fx.index.EXPECT().SetSpaceLimit(ctx, storeKey, uint64(12345))
+
+		resp, err = fx.handler.SpaceLimitSet(ctx, &fileproto.SpaceLimitSetRequest{
+			SpaceId: storeKey.SpaceId,
+			Limit:   12345,
+		})
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+	})
+
+	t.Run("check allowWrite combinations", func(t *testing.T) {
+		cases := []struct {
+			name     string
+			allowed  bool
+			enforced bool
+			want     bool
+		}{
+			{name: "allowed and enforced", allowed: true, enforced: true, want: true},
+			{name: "allowed and not enforced", allowed: true, enforced: false, want: true},
+			{name: "denied and not enforced", allowed: false, enforced: false, want: true},
+			{name: "denied and enforced", allowed: false, enforced: true, want: false},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				fx := newFixtureWithAuth(t, false)
+				defer fx.Finish(t)
+
+				ctx, _ := newRandKey()
+				fx.auth.EXPECT().Inspect(ctx, auth.Action{
+					Op:   "check",
+					Perm: authproto.Permission_FileWrite,
+				}).Return(auth.State{
+					Allowed:  tc.allowed,
+					Enforced: tc.enforced,
+				})
+
+				resp, err := fx.handler.Check(ctx, &fileproto.CheckRequest{})
+				require.NoError(t, err)
+				assert.Equal(t, tc.want, resp.AllowWrite)
+			})
+		}
+	})
+
+	t.Run("filesDelete admin and read RPCs make zero IsAllow calls", func(t *testing.T) {
+		fx := newFixtureWithAuth(t, false)
+		defer fx.Finish(t)
+
+		_, storeKey := newRandKey()
+		aclList := defaultAclList(t, storeKey.SpaceId)
+		idRaw, err := aclList.AclState().Identity().Marshall()
+		require.NoError(t, err)
+		storeKey.GroupId = aclList.AclState().Identity().Account()
+		ctx := peer.CtxWithIdentity(context.Background(), idRaw)
+
+		fx.aclService.EXPECT().ReadList(gomock.Any(), storeKey.SpaceId, gomock.Any()).
+			DoAndReturn(func(_ context.Context, _ string, fn func(list.AclList) error) error {
+				return fn(aclList)
+			}).AnyTimes()
+		fx.index.EXPECT().Migrate(ctx, storeKey).AnyTimes()
+		fx.index.EXPECT().CheckAndMoveOwnership(ctx, storeKey, storeKey.GroupId, gomock.Any()).Return(nil).AnyTimes()
+
+		// FilesDelete
+		fx.index.EXPECT().FileUnbind(ctx, storeKey, "f1")
+		_, err = fx.handler.FilesDelete(ctx, &fileproto.FilesDeleteRequest{
+			SpaceId: storeKey.SpaceId,
+			FileIds: []string{"f1"},
+		})
+		require.NoError(t, err)
+
+		// BlockGet
+		b := testutil.NewRandBlock(32)
+		fx.index.EXPECT().CidExists(ctx, b.Cid()).Return(true, nil)
+		fx.store.EXPECT().Get(ctx, b.Cid()).Return(b, nil)
+		getResp, err := fx.handler.BlockGet(ctx, &fileproto.BlockGetRequest{
+			SpaceId: storeKey.SpaceId,
+			Cid:     b.Cid().Bytes(),
+		})
+		require.NoError(t, err)
+		assert.Equal(t, b.RawData(), getResp.Data)
+
+		// BlocksCheck
+		fx.index.EXPECT().CidExistsInSpace(ctx, storeKey, []cid.Cid{b.Cid()}).Return([]cid.Cid{b.Cid()}, nil)
+		chkResp, err := fx.handler.BlocksCheck(ctx, &fileproto.BlocksCheckRequest{
+			SpaceId: storeKey.SpaceId,
+			Cids:    [][]byte{b.Cid().Bytes()},
+		})
+		require.NoError(t, err)
+		require.Len(t, chkResp.BlocksAvailability, 1)
+
+		// FilesInfo
+		fx.index.EXPECT().FileInfo(ctx, storeKey, "f1").Return([]index.FileInfo{{BytesUsage: 10, CidsCount: 1}}, nil)
+		fiResp, err := fx.handler.FilesInfo(ctx, &fileproto.FilesInfoRequest{
+			SpaceId: storeKey.SpaceId,
+			FileIds: []string{"f1"},
+		})
+		require.NoError(t, err)
+		require.Len(t, fiResp.FilesInfo, 1)
+
+		// FilesGet
+		fx.index.EXPECT().FilesList(ctx, storeKey).Return([]string{"f1", "f2"}, nil)
+		stream := &testFilesGetStream{ctx: ctx}
+		require.NoError(t, fx.handler.FilesGet(&fileproto.FilesGetRequest{SpaceId: storeKey.SpaceId}, stream))
+		assert.Equal(t, []string{"f1", "f2"}, stream.fileIds)
+
+		// SpaceInfo
+		fx.index.EXPECT().GroupInfo(ctx, storeKey.GroupId).Return(index.GroupInfo{
+			BytesUsage: 10,
+			Limit:      100,
+			SpaceIds:   []string{storeKey.SpaceId},
+		}, nil).Times(2)
+		fx.index.EXPECT().SpaceInfo(ctx, storeKey).Return(index.SpaceInfo{BytesUsage: 10}, nil).Times(2)
+		_, err = fx.handler.SpaceInfo(ctx, &fileproto.SpaceInfoRequest{SpaceId: storeKey.SpaceId})
+		require.NoError(t, err)
+
+		// AccountInfo
+		_, err = fx.handler.AccountInfo(ctx, &fileproto.AccountInfoRequest{})
+		require.NoError(t, err)
+
+		// AccountLimitSet & BlockDeleteUnbound
+		coordCtx := peer.CtxWithPeerId(context.Background(), "coord-peer")
+		fx.nodeConf.EXPECT().NodeTypes("coord-peer").Return([]nodeconf.NodeType{nodeconf.NodeTypeCoordinator}).Times(2)
+		fx.index.EXPECT().SetGroupLimit(coordCtx, storeKey.GroupId, uint64(999))
+		_, err = fx.handler.AccountLimitSet(coordCtx, &fileproto.AccountLimitSetRequest{
+			Identity: storeKey.GroupId,
+			Limit:    999,
+		})
+		require.NoError(t, err)
+
+		fx.index.EXPECT().DeleteUnboundCid(coordCtx, b.Cid()).Return(true, nil)
+		_, err = fx.handler.BlockDeleteUnbound(coordCtx, &fileproto.BlockDeleteUnboundRequest{Cid: b.Cid().Bytes()})
+		require.NoError(t, err)
+	})
+}
+
+func TestFileNode_RealAuthIntegration(t *testing.T) {
+	const coordPeerId = "12D3KooWKLCajM89S8unbt3tgGbRLgmiWnFZT3adn9A5pQciBSLa"
+
+	for _, enforced := range []bool{true, false} {
+		t.Run(fmt.Sprintf("enforced_%v", enforced), func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			networkKey, networkPub, err := crypto.GenerateRandomEd25519KeyPair()
+			require.NoError(t, err)
+
+			idx := mock_index.NewMockIndex(ctrl)
+			st := mock_store.NewMockStore(ctrl)
+			aclSrv := mock_acl.NewMockAclService(ctrl)
+			nc := mock_nodeconf.NewMockService(ctrl)
+			srv := server.New()
+			fn := New().(*fileNode)
+			a := new(app.App)
+
+			idx.EXPECT().Name().Return(index.CName).AnyTimes()
+			idx.EXPECT().Init(gomock.Any()).AnyTimes()
+			idx.EXPECT().Run(gomock.Any()).AnyTimes()
+			idx.EXPECT().Close(gomock.Any()).AnyTimes()
+
+			st.EXPECT().Name().Return(fileblockstore.CName).AnyTimes()
+			st.EXPECT().Init(gomock.Any()).AnyTimes()
+
+			aclSrv.EXPECT().Name().Return(acl.CName).AnyTimes()
+			aclSrv.EXPECT().Init(gomock.Any()).AnyTimes()
+			aclSrv.EXPECT().Run(gomock.Any()).AnyTimes()
+			aclSrv.EXPECT().Close(gomock.Any()).AnyTimes()
+
+			nc.EXPECT().Name().Return(nodeconf.CName).AnyTimes()
+			nc.EXPECT().Init(gomock.Any()).AnyTimes()
+			nc.EXPECT().Run(gomock.Any()).AnyTimes()
+			nc.EXPECT().Close(gomock.Any()).AnyTimes()
+			nc.EXPECT().Configuration().Return(nodeconf.Configuration{
+				Id:        "conf-1",
+				NetworkId: networkPub.Network(),
+				Nodes: []nodeconf.Node{
+					{PeerId: coordPeerId, Types: []nodeconf.NodeType{nodeconf.NodeTypeCoordinator}},
+				},
+			}).AnyTimes()
+			nc.EXPECT().ObserveChanges(gomock.Any())
+
+			conf := &config.Config{
+				Drpc: rpc.Config{Stream: rpc.StreamConfig{MaxMsgSizeMb: 10}},
+				Auth: auth.Config{Enforced: enforced},
+			}
+			a.Register(conf).
+				Register(metric.New()).
+				Register(nc).
+				Register(srv).
+				Register(auth.New()).
+				Register(idx).
+				Register(st).
+				Register(aclSrv).
+				Register(fn)
+			require.NoError(t, a.Start(context.Background()))
+			t.Cleanup(func() {
+				require.NoError(t, a.Close(context.Background()))
+				ctrl.Finish()
+			})
+
+			spaceId := testutil.NewRandSpaceId()
+			aclList := defaultAclList(t, spaceId)
+			ownerPub := aclList.AclState().Identity()
+			idRaw, err := ownerPub.Marshall()
+			require.NoError(t, err)
+			storeKey := index.Key{GroupId: ownerPub.Account(), SpaceId: spaceId}
+
+			aclSrv.EXPECT().ReadList(gomock.Any(), spaceId, gomock.Any()).
+				DoAndReturn(func(_ context.Context, _ string, cb func(list.AclList) error) error {
+					return cb(aclList)
+				}).AnyTimes()
+			idx.EXPECT().Migrate(gomock.Any(), storeKey).AnyTimes()
+			idx.EXPECT().CheckAndMoveOwnership(gomock.Any(), storeKey, storeKey.GroupId, gomock.Any()).Return(nil).AnyTimes()
+			idx.EXPECT().CheckLimits(gomock.Any(), storeKey).AnyTimes()
+			idx.EXPECT().BlocksLock(gomock.Any(), gomock.Any()).Return(func() {}, nil).AnyTimes()
+			idx.EXPECT().BlocksGetNonExistent(gomock.Any(), gomock.Any()).
+				DoAndReturn(func(_ context.Context, bs []blocks.Block) ([]blocks.Block, error) { return bs, nil }).AnyTimes()
+			st.EXPECT().Add(gomock.Any(), gomock.Any()).AnyTimes()
+			idx.EXPECT().BlocksAdd(gomock.Any(), gomock.Any()).AnyTimes()
+			idx.EXPECT().OnBlockUploaded(gomock.Any(), gomock.Any()).AnyTimes()
+			idx.EXPECT().CidEntriesByBlocks(gomock.Any(), gomock.Any()).Return(&index.CidEntries{}, nil).AnyTimes()
+			idx.EXPECT().FileBind(gomock.Any(), storeKey, gomock.Any(), gomock.Any()).AnyTimes()
+
+			now := uint64(time.Now().Unix())
+			emptyReceipt, err := auth.IssueReceipt(networkKey, auth.ReceiptParams{
+				Account:    ownerPub,
+				IssuedAt:   now - 60,
+				ValidUntil: now + 3600,
+			})
+			require.NoError(t, err)
+			paidReceipt, err := auth.IssueReceipt(networkKey, auth.ReceiptParams{
+				Account:    ownerPub,
+				IssuedAt:   now - 60,
+				ValidUntil: now + 3600,
+				Grants: []*authproto.Grant{{
+					Perms:      []authproto.Permission{authproto.Permission_FileWrite},
+					ValidUntil: now + 3600,
+					Scope:      &authproto.Grant_AllSpaces{AllSpaces: true},
+				}},
+			})
+			require.NoError(t, err)
+
+			baseCtx := peer.CtxWithIdentity(peer.CtxWithPeerId(context.Background(), "client-peer"), idRaw)
+			emptyCtx := peer.CtxWithHeaders(baseCtx, map[string][]byte{auth.HeaderSyncReceipt: emptyReceipt})
+			paidCtx := peer.CtxWithHeaders(baseCtx, map[string][]byte{auth.HeaderSyncReceipt: paidReceipt})
+
+			b := testutil.NewRandBlock(256)
+			pushReq := &fileproto.BlockPushRequest{
+				SpaceId: spaceId,
+				FileId:  "file-1",
+				Cid:     b.Cid().Bytes(),
+				Data:    b.RawData(),
+			}
+
+			// Missing and empty receipt before any paid receipt is cached for the account.
+			for name, clientCtx := range map[string]context.Context{
+				"missing": baseCtx,
+				"empty":   emptyCtx,
+			} {
+				chk, cErr := fn.handler.Check(clientCtx, &fileproto.CheckRequest{})
+				require.NoError(t, cErr, name)
+				assert.Equal(t, !enforced, chk.AllowWrite, name)
+
+				_, pErr := fn.handler.BlockPush(clientCtx, pushReq)
+				if enforced {
+					require.ErrorIs(t, pErr, auth.ErrGrantRequired, name)
+				} else {
+					require.NoError(t, pErr, name)
+				}
+			}
+
+			// Coordinator peer is exempt on invite BlockPush (SpaceId: "", FileId: "").
+			coordCtx := peer.CtxWithPeerId(context.Background(), coordPeerId)
+			nc.EXPECT().NodeTypes(coordPeerId).Return([]nodeconf.NodeType{nodeconf.NodeTypeCoordinator})
+			inviteBlock := testutil.NewRandBlock(128)
+			_, err = fn.handler.BlockPush(coordCtx, &fileproto.BlockPushRequest{
+				Cid:  inviteBlock.Cid().Bytes(),
+				Data: inviteBlock.RawData(),
+			})
+			require.NoError(t, err)
+
+			// Signed receipt over dRPC server verifies both Auth.CheckAuth and File.BlockPush.
+			conn := dialTestDRPC(t, srv, paidCtx)
+			authClient := authproto.NewDRPCAuthClient(conn)
+			authResp, err := authClient.CheckAuth(context.Background(), &authproto.CheckAuthRequest{
+				Perm:    authproto.Permission_FileWrite,
+				SpaceId: spaceId,
+			})
+			require.NoError(t, err)
+			assert.True(t, authResp.Allowed)
+			assert.Equal(t, enforced, authResp.Enforced)
+			assert.Equal(t, authproto.TokenStatus_TokenValid, authResp.Status)
+
+			fileClient := fileproto.NewDRPCFileClient(conn)
+			chkResp, err := fileClient.Check(context.Background(), &fileproto.CheckRequest{})
+			require.NoError(t, err)
+			assert.True(t, chkResp.AllowWrite)
+
+			_, err = fileClient.BlockPush(context.Background(), pushReq)
+			require.NoError(t, err)
+
+			// Separate account without a grant over dRPC gets ErrGrantRequired when enforced.
+			_, unpaidPub, err := crypto.GenerateRandomEd25519KeyPair()
+			require.NoError(t, err)
+			unpaidRaw, err := unpaidPub.Marshall()
+			require.NoError(t, err)
+			unpaidCtx := peer.CtxWithIdentity(peer.CtxWithPeerId(context.Background(), "unpaid-peer"), unpaidRaw)
+			unpaidConn := dialTestDRPC(t, srv, unpaidCtx)
+			if !enforced {
+				aclSrv.EXPECT().Permissions(gomock.Any(), gomock.Any(), spaceId).
+					DoAndReturn(func(_ context.Context, identity crypto.PubKey, _ string) (list.AclPermissions, error) {
+						assert.True(t, unpaidPub.Equals(identity))
+						return list.AclPermissions(list.AclPermissionsWriter), nil
+					})
+			}
+			_, err = fileproto.NewDRPCFileClient(unpaidConn).BlockPush(context.Background(), pushReq)
+			if enforced {
+				require.Error(t, err)
+				assert.True(t, auth.IsGrantDenied(err))
+				assert.ErrorIs(t, rpcerr.Unwrap(err), auth.ErrGrantRequired)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+func dialTestDRPC(t *testing.T, srv server.DRPCServer, peerCtx context.Context) drpc.Conn {
+	t.Helper()
+	serverConn, clientConn := net.Pipe()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = srv.ServeConn(peerCtx, serverConn)
+	}()
+	conn := encoding.WrapConnEncoding(drpcconn.New(clientConn), false)
+	t.Cleanup(func() {
+		_ = conn.Close()
+		_ = serverConn.Close()
+		<-done
+	})
+	return conn
 }
