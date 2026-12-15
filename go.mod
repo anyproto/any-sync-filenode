@@ -6,7 +6,7 @@ require (
 	github.com/OneOfOne/xxhash v1.2.8
 	github.com/ahmetb/govvv v0.3.0
 	github.com/anyproto/any-store v1.0.4
-	github.com/anyproto/any-sync v0.13.13-0.20261215035113-aec89278081a
+	github.com/anyproto/any-sync v0.13.13-0.20261215151410-8c174e0669d7
 	github.com/aws/aws-sdk-go v1.55.8
 	github.com/cespare/xxhash/v2 v2.3.0
 	github.com/go-redsync/redsync/v4 v4.18.2
