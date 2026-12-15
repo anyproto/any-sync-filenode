@@ -2,6 +2,7 @@ package filenode
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/anyproto/any-sync/auth"
@@ -19,6 +20,8 @@ const (
 	cidSizeLimit            = 4 << 20  // 4 Mb
 	fileInfoReqLimit        = 1000
 )
+
+var errAccessDenied = errors.New("access denied")
 
 type rpcHandler struct {
 	f *fileNode
@@ -69,7 +72,7 @@ func (r rpcHandler) BlockPush(ctx context.Context, req *fileproto.BlockPushReque
 			metric.Size(len(req.Data)),
 			metric.Cid(c.String()),
 			metric.FileId(req.FileId),
-			zap.Error(err),
+			zap.Error(requestLogErr(err)),
 		)
 	}()
 	if !r.f.auth.IsAllow(ctx, auth.Action{
@@ -119,7 +122,7 @@ func (r rpcHandler) BlockPushMany(ctx context.Context, req *fileproto.BlockPushM
 			metric.Size(dataSum),
 			zap.Int("cidCount", cidCount),
 			zap.Int("fileCount", fileCount),
-			zap.Error(err),
+			zap.Error(requestLogErr(err)),
 		)
 	}()
 	if !r.allowPushMany(ctx, req.GetFileBlocks()) {
@@ -228,7 +231,7 @@ func (r rpcHandler) BlocksBind(ctx context.Context, req *fileproto.BlocksBindReq
 			metric.SpaceId(req.SpaceId),
 			metric.FileId(req.FileId),
 			metric.Size(len(req.Cids)),
-			zap.Error(err),
+			zap.Error(requestLogErr(err)),
 		)
 	}()
 	if !r.f.auth.IsAllow(ctx, auth.Action{
@@ -401,7 +404,7 @@ func (r rpcHandler) SpaceLimitSet(ctx context.Context, req *fileproto.SpaceLimit
 		r.f.metric.RequestLog(ctx,
 			"file.spaceLimitSet",
 			metric.TotalDur(time.Since(st)),
-			zap.Error(err),
+			zap.Error(requestLogErr(err)),
 		)
 	}()
 	if !r.f.auth.IsAllow(ctx, auth.Action{
@@ -437,4 +440,11 @@ func convertCids(bCids [][]byte) (cids []cid.Cid) {
 		}
 	}
 	return
+}
+
+func requestLogErr(err error) error {
+	if auth.IsGrantDenied(err) {
+		return errAccessDenied
+	}
+	return err
 }

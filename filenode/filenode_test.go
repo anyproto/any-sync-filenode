@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -31,6 +32,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 	"storj.io/drpc"
 	"storj.io/drpc/drpcconn"
 
@@ -702,8 +705,43 @@ func defaultAclList(t *testing.T, spaceId string) list.AclList {
 	return newAclList(t, spaceId, "a.init::a")
 }
 
+type requestLogEntry struct {
+	fields map[string]any
+	rpc    string
+}
+
+type recordingMetric struct {
+	metric.Metric
+	entries []requestLogEntry
+	mu      sync.Mutex
+}
+
+func (m *recordingMetric) RequestLog(ctx context.Context, rpc string, fields ...zap.Field) {
+	enc := zapcore.NewMapObjectEncoder()
+	for _, f := range fields {
+		f.AddTo(enc)
+	}
+	m.mu.Lock()
+	m.entries = append(m.entries, requestLogEntry{
+		rpc:    rpc,
+		fields: enc.Fields,
+	})
+	m.mu.Unlock()
+	m.Metric.RequestLog(ctx, rpc, fields...)
+}
+
+func (m *recordingMetric) lastEntry() (requestLogEntry, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.entries) == 0 {
+		return requestLogEntry{}, false
+	}
+	return m.entries[len(m.entries)-1], true
+}
+
 type fixture struct {
 	*fileNode
+	metric     *recordingMetric
 	auth       *mock_auth.MockAuthService
 	index      *mock_index.MockIndex
 	store      *mock_store.MockStore
@@ -751,6 +789,7 @@ func newFixtureWithAuth(t *testing.T, allowAll bool) *fixture {
 	ctrl := gomock.NewController(t)
 	fx := &fixture{
 		fileNode:   New().(*fileNode),
+		metric:     &recordingMetric{Metric: metric.New()},
 		auth:       mock_auth.NewMockAuthService(ctrl),
 		index:      mock_index.NewMockIndex(ctrl),
 		store:      mock_store.NewMockStore(ctrl),
@@ -787,7 +826,7 @@ func newFixtureWithAuth(t *testing.T, allowAll bool) *fixture {
 	fx.nodeConf.EXPECT().Run(gomock.Any()).AnyTimes()
 	fx.nodeConf.EXPECT().Close(gomock.Any()).AnyTimes()
 
-	fx.a.Register(metric.New()).
+	fx.a.Register(fx.metric).
 		Register(fx.serv).
 		Register(fx.auth).
 		Register(fx.index).
@@ -1293,6 +1332,70 @@ func TestFileNode_SyncGrants(t *testing.T) {
 		fx.index.EXPECT().DeleteUnboundCid(coordCtx, b.Cid()).Return(true, nil)
 		_, err = fx.handler.BlockDeleteUnbound(coordCtx, &fileproto.BlockDeleteUnboundRequest{Cid: b.Cid().Bytes()})
 		require.NoError(t, err)
+	})
+
+	t.Run("RequestLog logs grant denials as neutral access denied while preserving request fields", func(t *testing.T) {
+		fx := newFixtureWithAuth(t, false)
+		defer fx.Finish(t)
+
+		ctx, storeKey := newRandKey()
+		b := testutil.NewRandBlock(64)
+
+		fx.auth.EXPECT().IsAllow(ctx, gomock.Any()).Return(false).Times(4)
+
+		_, err := fx.handler.BlockPush(ctx, &fileproto.BlockPushRequest{
+			SpaceId: storeKey.SpaceId,
+			FileId:  "file-1",
+			Cid:     b.Cid().Bytes(),
+			Data:    b.RawData(),
+		})
+		require.ErrorIs(t, err, auth.ErrGrantRequired)
+		entry, ok := fx.metric.lastEntry()
+		require.True(t, ok)
+		assert.Equal(t, "file.blockPush", entry.rpc)
+		assert.Equal(t, errAccessDenied.Error(), entry.fields["error"])
+		assert.NotContains(t, entry.fields["error"], auth.ErrGrantRequired.Error())
+		assert.Equal(t, storeKey.SpaceId, entry.fields["spaceId"])
+		assert.Equal(t, "file-1", entry.fields["fileId"])
+
+		_, err = fx.handler.BlockPushMany(ctx, &fileproto.BlockPushManyRequest{
+			FileBlocks: []*fileproto.FileBlocks{{
+				SpaceId: storeKey.SpaceId,
+				FileId:  "file-1",
+				Blocks:  []*fileproto.Block{{Cid: b.Cid().Bytes(), Data: b.RawData()}},
+			}},
+		})
+		require.ErrorIs(t, err, auth.ErrGrantRequired)
+		entry, ok = fx.metric.lastEntry()
+		require.True(t, ok)
+		assert.Equal(t, "file.blockPushMany", entry.rpc)
+		assert.Equal(t, errAccessDenied.Error(), entry.fields["error"])
+		assert.NotContains(t, entry.fields["error"], auth.ErrGrantRequired.Error())
+
+		_, err = fx.handler.BlocksBind(ctx, &fileproto.BlocksBindRequest{
+			SpaceId: storeKey.SpaceId,
+			FileId:  "file-1",
+			Cids:    [][]byte{b.Cid().Bytes()},
+		})
+		require.ErrorIs(t, err, auth.ErrGrantRequired)
+		entry, ok = fx.metric.lastEntry()
+		require.True(t, ok)
+		assert.Equal(t, "file.blocksBind", entry.rpc)
+		assert.Equal(t, errAccessDenied.Error(), entry.fields["error"])
+		assert.NotContains(t, entry.fields["error"], auth.ErrGrantRequired.Error())
+		assert.Equal(t, storeKey.SpaceId, entry.fields["spaceId"])
+		assert.Equal(t, "file-1", entry.fields["fileId"])
+
+		_, err = fx.handler.SpaceLimitSet(ctx, &fileproto.SpaceLimitSetRequest{
+			SpaceId: storeKey.SpaceId,
+			Limit:   100,
+		})
+		require.ErrorIs(t, err, auth.ErrGrantRequired)
+		entry, ok = fx.metric.lastEntry()
+		require.True(t, ok)
+		assert.Equal(t, "file.spaceLimitSet", entry.rpc)
+		assert.Equal(t, errAccessDenied.Error(), entry.fields["error"])
+		assert.NotContains(t, entry.fields["error"], auth.ErrGrantRequired.Error())
 	})
 }
 
