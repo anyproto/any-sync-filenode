@@ -5,6 +5,7 @@ import (
 
 	commonaccount "github.com/anyproto/any-sync/accountservice"
 	"github.com/anyproto/any-sync/app"
+	"github.com/anyproto/any-sync/auth"
 	"github.com/anyproto/any-sync/metric"
 	"github.com/anyproto/any-sync/net/rpc"
 	"github.com/anyproto/any-sync/net/secureservice"
@@ -46,6 +47,7 @@ type Config struct {
 	DefaultLimit             uint64                 `yaml:"defaultLimit"`
 	PersistTtl               uint                   `yaml:"persistTtl"`
 	Secure                   secureservice.Config   `yaml:"secure"`
+	Auth                     auth.Config            `yaml:"auth"`
 }
 
 func (c *Config) Init(a *app.App) (err error) {
@@ -102,4 +104,9 @@ func (c *Config) GetQuic() quic.Config {
 
 func (c Config) GetSecureService() secureservice.Config {
 	return c.Secure
+}
+
+// GetAuth returns the sync grant auth configuration.
+func (c *Config) GetAuth() auth.Config {
+	return c.Auth
 }

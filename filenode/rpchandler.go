@@ -2,8 +2,11 @@ package filenode
 
 import (
 	"context"
+	"errors"
 	"time"
 
+	"github.com/anyproto/any-sync/auth"
+	"github.com/anyproto/any-sync/auth/authproto"
 	"github.com/anyproto/any-sync/commonfile/fileproto"
 	"github.com/anyproto/any-sync/commonfile/fileproto/fileprotoerr"
 	"github.com/anyproto/any-sync/metric"
@@ -17,6 +20,8 @@ const (
 	cidSizeLimit            = 4 << 20  // 4 Mb
 	fileInfoReqLimit        = 1000
 )
+
+var errAccessDenied = errors.New("access denied")
 
 type rpcHandler struct {
 	f *fileNode
@@ -67,9 +72,16 @@ func (r rpcHandler) BlockPush(ctx context.Context, req *fileproto.BlockPushReque
 			metric.Size(len(req.Data)),
 			metric.Cid(c.String()),
 			metric.FileId(req.FileId),
-			zap.Error(err),
+			zap.Error(requestLogErr(err)),
 		)
 	}()
+	if !r.f.auth.IsAllow(ctx, auth.Action{
+		SpaceId: req.SpaceId,
+		Op:      "blockPush",
+		Perm:    authproto.Permission_FileWrite,
+	}) {
+		return nil, auth.ErrGrantRequired
+	}
 	c, err = cid.Cast(req.Cid)
 	if err != nil {
 		return nil, err
@@ -110,11 +122,17 @@ func (r rpcHandler) BlockPushMany(ctx context.Context, req *fileproto.BlockPushM
 			metric.Size(dataSum),
 			zap.Int("cidCount", cidCount),
 			zap.Int("fileCount", fileCount),
-			zap.Error(err),
+			zap.Error(requestLogErr(err)),
 		)
 	}()
+	if !r.allowPushMany(ctx, req.GetFileBlocks()) {
+		return nil, auth.ErrGrantRequired
+	}
 
-	for _, fileBlock := range req.FileBlocks {
+	for _, fileBlock := range req.GetFileBlocks() {
+		if fileBlock == nil {
+			continue
+		}
 		bs := make([]blocks.Block, 0, len(fileBlock.Blocks))
 		for _, block := range fileBlock.Blocks {
 			var c cid.Cid
@@ -151,6 +169,39 @@ func (r rpcHandler) BlockPushMany(ctx context.Context, req *fileproto.BlockPushM
 	return &fileproto.Ok{}, nil
 }
 
+func (r rpcHandler) allowPushMany(ctx context.Context, fileBlocks []*fileproto.FileBlocks) bool {
+	var (
+		firstSpace string
+		hasFirst   bool
+		seenSpaces map[string]struct{}
+	)
+	for _, fb := range fileBlocks {
+		spaceId := fb.GetSpaceId()
+		if !hasFirst {
+			firstSpace = spaceId
+			hasFirst = true
+		} else if spaceId == firstSpace {
+			continue
+		} else {
+			if seenSpaces == nil {
+				seenSpaces = map[string]struct{}{firstSpace: {}}
+			}
+			if _, ok := seenSpaces[spaceId]; ok {
+				continue
+			}
+			seenSpaces[spaceId] = struct{}{}
+		}
+		if !r.f.auth.IsAllow(ctx, auth.Action{
+			SpaceId: spaceId,
+			Op:      "blockPushMany",
+			Perm:    authproto.Permission_FileWrite,
+		}) {
+			return false
+		}
+	}
+	return true
+}
+
 func (r rpcHandler) BlocksCheck(ctx context.Context, req *fileproto.BlocksCheckRequest) (resp *fileproto.BlocksCheckResponse, err error) {
 	st := time.Now()
 	defer func() {
@@ -180,9 +231,16 @@ func (r rpcHandler) BlocksBind(ctx context.Context, req *fileproto.BlocksBindReq
 			metric.SpaceId(req.SpaceId),
 			metric.FileId(req.FileId),
 			metric.Size(len(req.Cids)),
-			zap.Error(err),
+			zap.Error(requestLogErr(err)),
 		)
 	}()
+	if !r.f.auth.IsAllow(ctx, auth.Action{
+		SpaceId: req.SpaceId,
+		Op:      "blocksBind",
+		Perm:    authproto.Permission_FileWrite,
+	}) {
+		return nil, auth.ErrGrantRequired
+	}
 	if err = r.f.BlocksBind(ctx, req.SpaceId, req.FileId, convertCids(req.Cids)...); err != nil {
 		return nil, err
 	}
@@ -257,16 +315,20 @@ func (r rpcHandler) FilesGet(req *fileproto.FilesGetRequest, stream fileproto.DR
 }
 
 func (r rpcHandler) Check(ctx context.Context, req *fileproto.CheckRequest) (*fileproto.CheckResponse, error) {
-	st := time.Now()
+	start := time.Now()
 	defer func() {
 		r.f.metric.RequestLog(ctx,
 			"file.check",
-			metric.TotalDur(time.Since(st)),
+			metric.TotalDur(time.Since(start)),
 		)
 	}()
+	st := r.f.auth.Inspect(ctx, auth.Action{
+		Op:   "check",
+		Perm: authproto.Permission_FileWrite,
+	})
 	return &fileproto.CheckResponse{
 		SpaceIds:   nil,
-		AllowWrite: true,
+		AllowWrite: st.Allowed || !st.Enforced,
 	}, nil
 }
 
@@ -342,10 +404,17 @@ func (r rpcHandler) SpaceLimitSet(ctx context.Context, req *fileproto.SpaceLimit
 		r.f.metric.RequestLog(ctx,
 			"file.spaceLimitSet",
 			metric.TotalDur(time.Since(st)),
-			zap.Error(err),
+			zap.Error(requestLogErr(err)),
 		)
 	}()
-	if err = r.f.SpaceLimitSet(ctx, req.SpaceId, req.Limit); err != nil {
+	if !r.f.auth.IsAllow(ctx, auth.Action{
+		SpaceId: req.GetSpaceId(),
+		Op:      "spaceLimitSet",
+		Perm:    authproto.Permission_FileWrite,
+	}) {
+		return nil, auth.ErrGrantRequired
+	}
+	if err = r.f.SpaceLimitSet(ctx, req.GetSpaceId(), req.GetLimit()); err != nil {
 		return
 	}
 	return &fileproto.Ok{}, nil
@@ -371,4 +440,11 @@ func convertCids(bCids [][]byte) (cids []cid.Cid) {
 		}
 	}
 	return
+}
+
+func requestLogErr(err error) error {
+	if auth.IsGrantDenied(err) {
+		return errAccessDenied
+	}
+	return err
 }

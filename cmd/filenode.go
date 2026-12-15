@@ -14,6 +14,7 @@ import (
 	"github.com/anyproto/any-sync/acl"
 	"github.com/anyproto/any-sync/app"
 	"github.com/anyproto/any-sync/app/logger"
+	"github.com/anyproto/any-sync/auth"
 	"github.com/anyproto/any-sync/consensus/consensusclient"
 	"github.com/anyproto/any-sync/coordinator/coordinatorclient"
 	"github.com/anyproto/any-sync/coordinator/nodeconfsource"
@@ -122,6 +123,7 @@ func Bootstrap(a *app.App) {
 		Register(redisprovider.New()).
 		Register(index.New()).
 		Register(server.New()).
+		Register(auth.New()).
 		Register(filenode.New()).
 		Register(deletelog.New()).
 		Register(yamux.New()).

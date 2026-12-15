@@ -9,6 +9,7 @@ import (
 	"github.com/anyproto/any-sync/acl"
 	"github.com/anyproto/any-sync/app"
 	"github.com/anyproto/any-sync/app/logger"
+	"github.com/anyproto/any-sync/auth"
 	"github.com/anyproto/any-sync/commonfile/fileblockstore"
 	"github.com/anyproto/any-sync/commonfile/fileproto"
 	"github.com/anyproto/any-sync/commonfile/fileproto/fileprotoerr"
@@ -46,6 +47,7 @@ type Service interface {
 
 type fileNode struct {
 	acl      acl.AclService
+	auth     auth.AuthService
 	index    index.Index
 	store    store.Store
 	metric   metric.Metric
@@ -55,6 +57,7 @@ type fileNode struct {
 
 func (fn *fileNode) Init(a *app.App) (err error) {
 	fn.acl = a.MustComponent(acl.CName).(acl.AclService)
+	fn.auth = a.MustComponent(auth.CName).(auth.AuthService)
 	fn.store = a.MustComponent(fileblockstore.CName).(store.Store)
 	fn.index = a.MustComponent(index.CName).(index.Index)
 	fn.handler = &rpcHandler{f: fn}
@@ -342,12 +345,6 @@ func (fn *fileNode) accountInfo(ctx context.Context, identity string) (info *fil
 	return
 }
 
-func removeOneToOneSuffix(spaceId string) string {
-	spaceId = strings.TrimSuffix(spaceId, "#0")
-	spaceId = strings.TrimSuffix(spaceId, "#1")
-	return spaceId
-}
-
 func (fn *fileNode) spaceInfo(ctx context.Context, key index.Key, groupInfo index.GroupInfo) (info *fileproto.SpaceInfoResponse, err error) {
 	info = &fileproto.SpaceInfoResponse{}
 	info.SpaceId = removeOneToOneSuffix(key.SpaceId)
@@ -492,4 +489,10 @@ func (fn *fileNode) OwnershipTransfer(ctx context.Context, spaceId, oldIdentity,
 		return
 	}
 	return fn.index.CheckAndMoveOwnership(ctx, index.Key{GroupId: ownerPubKey.Account(), SpaceId: spaceId}, oldIdentity, ownerRecordIndex)
+}
+
+func removeOneToOneSuffix(spaceId string) string {
+	spaceId = strings.TrimSuffix(spaceId, "#0")
+	spaceId = strings.TrimSuffix(spaceId, "#1")
+	return spaceId
 }
